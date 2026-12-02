@@ -211,7 +211,46 @@ func TestGetScaleDownDelaySecondsOrDefault(t *testing.T) {
 			},
 		}
 		assert.Equal(t, time.Duration(scaleDownDelaySeconds)*time.Second, GetScaleDownDelaySecondsOrDefault(canaryWithTrafficRouting))
+
+		canaryWithTrafficRouting.Spec.Strategy.Canary.DynamicStableScale = true
+		canaryWithTrafficRouting.Spec.Strategy.Canary.StableScaleDownPolicy = &v1alpha1.StableScaleDownPolicy{DelaySeconds: ptr.To[int32](90)}
+		assert.Equal(t, 90*time.Second, GetScaleDownDelaySecondsOrDefault(canaryWithTrafficRouting))
 	}
+}
+
+func TestGetStableScaleDownDelaySeconds(t *testing.T) {
+	delaySeconds := int32(30)
+	withPolicy := &v1alpha1.Rollout{
+		Spec: v1alpha1.RolloutSpec{
+			Strategy: v1alpha1.RolloutStrategy{
+				Canary: &v1alpha1.CanaryStrategy{
+					DynamicStableScale: true,
+					StableScaleDownPolicy: &v1alpha1.StableScaleDownPolicy{
+						DelaySeconds: &delaySeconds,
+					},
+				},
+			},
+		},
+	}
+	dur := GetStableScaleDownDelaySeconds(withPolicy)
+	assert.NotNil(t, dur)
+	assert.Equal(t, 30*time.Second, *dur)
+
+	assert.Nil(t, GetStableScaleDownDelaySeconds(nil))
+	withPolicy.Spec.Strategy.Canary.StableScaleDownPolicy.DelaySeconds = ptr.To[int32](0)
+	assert.Nil(t, GetStableScaleDownDelaySeconds(withPolicy))
+	assert.Nil(t, GetStableScaleDownDelaySeconds(&v1alpha1.Rollout{
+		Spec: v1alpha1.RolloutSpec{
+			Strategy: v1alpha1.RolloutStrategy{
+				Canary: &v1alpha1.CanaryStrategy{
+					DynamicStableScale: false,
+					StableScaleDownPolicy: &v1alpha1.StableScaleDownPolicy{
+						DelaySeconds: &delaySeconds,
+					},
+				},
+			},
+		},
+	}))
 }
 
 func TestGetAbortScaleDownDelaySecondsOrDefault(t *testing.T) {
@@ -429,4 +468,23 @@ func TestSetDefaults(t *testing.T) {
 	assert.Equal(t, DefaultDescribeTagsLimit, GetDescribeTagsLimit())
 	SetDescribeTagsLimit(2)
 	assert.Equal(t, 2, GetDescribeTagsLimit())
+}
+
+func TestGetRolloutPluginTimeoutSecondsOrDefault(t *testing.T) {
+	seconds := int32(42)
+	rp := &v1alpha1.RolloutPlugin{Spec: v1alpha1.RolloutPluginSpec{TimeoutSeconds: &seconds}}
+	assert.Equal(t, int32(42), GetRolloutPluginTimeoutSecondsOrDefault(rp))
+
+	assert.Equal(t, DefaultProgressDeadlineSeconds, GetRolloutPluginTimeoutSecondsOrDefault(&v1alpha1.RolloutPlugin{}))
+
+	// spec.plugin.config is opaque to the controller and must not influence the deadline.
+	rpConfig := &v1alpha1.RolloutPlugin{Spec: v1alpha1.RolloutPluginSpec{
+		Plugin: v1alpha1.PluginStep{Config: []byte(`{"timeoutSeconds": 5}`)},
+	}}
+	assert.Equal(t, DefaultProgressDeadlineSeconds, GetRolloutPluginTimeoutSecondsOrDefault(rpConfig))
+}
+
+func TestGetRolloutPluginTimeoutAbort(t *testing.T) {
+	assert.True(t, GetRolloutPluginTimeoutAbort(&v1alpha1.RolloutPlugin{Spec: v1alpha1.RolloutPluginSpec{TimeoutAbort: true}}))
+	assert.False(t, GetRolloutPluginTimeoutAbort(&v1alpha1.RolloutPlugin{}))
 }

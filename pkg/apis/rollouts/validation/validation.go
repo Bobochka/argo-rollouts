@@ -3,6 +3,7 @@ package validation
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -67,7 +68,7 @@ const (
 	ScaleDownLimitLargerThanRevisionLimit = "This rollout's revision history limit can not be smaller than the rollout's scale down limit"
 	// InvalidTrafficRoutingMessage indicates that both canary and stable service must be set to use Traffic Routing
 	InvalidTrafficRoutingMessage = "Canary service and Stable service must to be set to use Traffic Routing"
-	// InvalidAnalysisArgsMessage indicates that arguments provided in analysis steps are refrencing un-supported metadatafield.
+	// InvalidAnalysisArgsMessage indicates that arguments provided in analysis steps are referencing un-supported metadatafield.
 	//supported fields are "metadata.annotations", "metadata.labels", "metadata.name", "metadata.namespace", "metadata.uid"
 	InvalidAnalysisArgsMessage = "Analyses arguments must refer to valid object metadata supported by downwardAPI"
 	// InvalidCanaryScaleDownDelay indicates that canary.scaleDownDelaySeconds cannot be used
@@ -76,6 +77,12 @@ const (
 	InvalidCanaryDynamicStableScale = "Canary dynamicStableScale can only be used with traffic routing"
 	// InvalidCanaryDynamicStableScaleWithScaleDownDelay indicates that canary.dynamicStableScale cannot be used with scaleDownDelaySeconds
 	InvalidCanaryDynamicStableScaleWithScaleDownDelay = "Canary dynamicStableScale cannot be used with scaleDownDelaySeconds"
+	// InvalidStableScaleDownPolicyRequiresDynamicStableScale indicates stableScaleDownPolicy requires dynamicStableScale
+	InvalidStableScaleDownPolicyRequiresDynamicStableScale = "Canary stableScaleDownPolicy can only be used with dynamicStableScale"
+	// InvalidStableScaleDownPolicyRequiresTrafficRouting indicates stableScaleDownPolicy requires traffic routing
+	InvalidStableScaleDownPolicyRequiresTrafficRouting = "Canary stableScaleDownPolicy can only be used with traffic routing"
+	// InvalidStableScaleDownPolicyDelaySeconds indicates stableScaleDownPolicy.delaySeconds must be non-negative
+	InvalidStableScaleDownPolicyDelaySeconds = "Canary stableScaleDownPolicy.delaySeconds must be greater than or equal to zero"
 	// InvalidCanaryMaxWeightOnlySupportInNginxAndPlugins indicates that canary.maxTrafficWeight cannot be used
 	InvalidCanaryMaxWeightOnlySupportInNginxAndPlugins = "Canary maxTrafficWeight in traffic routing only supported in Nginx and Plugins"
 	// InvalidPingPongProvidedMessage indicates that both ping and pong service must be set to use Ping-Pong feature
@@ -89,6 +96,9 @@ const (
 	// InvalideStepRouteNameNotFoundInManagedRoutes A step has been configured that requires managedRoutes and the route name
 	// is missing from managedRoutes
 	InvalideStepRouteNameNotFoundInManagedRoutes = "Steps define a route that does not exist in spec.strategy.canary.trafficRouting.managedRoutes"
+	// DuplicateEphemeralMetadataWarning indicates that a label/annotation is defined both in the pod template and in ephemeral metadata.
+	// TODO: turn this into a validation error in a future version
+	DuplicateEphemeralMetadataWarning = "Rollout %q defines %s %q in both spec.template.metadata.%s and %s.%s. Overriding pod template metadata with ephemeral metadata is deprecated and will be prohibited in a future version of Argo Rollouts. Define it in only one place."
 )
 
 // allowAllPodValidationOptions allows all pod options to be true for the purposes of rollout pod
@@ -124,6 +134,39 @@ func ValidateRollout(rollout *v1alpha1.Rollout) field.ErrorList {
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, ValidateRolloutSpec(rollout, field.NewPath("spec"))...)
 	return allErrs
+}
+
+// GetRolloutWarnings returns non-blocking warnings about the rollout spec.
+// Currently it reports labels/annotations that are defined both in the pod template and in ephemeral metadata.
+func GetRolloutWarnings(rollout *v1alpha1.Rollout) []string {
+	var warnings []string
+	check := func(path string, md *v1alpha1.PodTemplateMetadata) {
+		if md == nil {
+			return
+		}
+		warnings = append(warnings, duplicateKeyWarnings(rollout.Name, "label", "labels", path, rollout.Spec.Template.Labels, md.Labels)...)
+		warnings = append(warnings, duplicateKeyWarnings(rollout.Name, "annotation", "annotations", path, rollout.Spec.Template.Annotations, md.Annotations)...)
+	}
+	if canary := rollout.Spec.Strategy.Canary; canary != nil {
+		check("spec.strategy.canary.canaryMetadata", canary.CanaryMetadata)
+		check("spec.strategy.canary.stableMetadata", canary.StableMetadata)
+	}
+	if blueGreen := rollout.Spec.Strategy.BlueGreen; blueGreen != nil {
+		check("spec.strategy.blueGreen.previewMetadata", blueGreen.PreviewMetadata)
+		check("spec.strategy.blueGreen.activeMetadata", blueGreen.ActiveMetadata)
+	}
+	return warnings
+}
+
+func duplicateKeyWarnings(rolloutName, kind, field, path string, template, ephemeral map[string]string) []string {
+	var warnings []string
+	for key := range ephemeral {
+		if _, ok := template[key]; ok {
+			warnings = append(warnings, fmt.Sprintf(DuplicateEphemeralMetadataWarning, rolloutName, kind, key, field, path, field))
+		}
+	}
+	slices.Sort(warnings)
+	return warnings
 }
 
 // ValidateRolloutSpec checks for a valid spec otherwise returns a list of errors.
@@ -302,9 +345,20 @@ func ValidateRolloutStrategyCanary(rollout *v1alpha1.Rollout, fldPath *field.Pat
 		if canary.DynamicStableScale {
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("dynamicStableScale"), canary.DynamicStableScale, InvalidCanaryDynamicStableScale))
 		}
+		if canary.StableScaleDownPolicy != nil {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("stableScaleDownPolicy"), canary.StableScaleDownPolicy, InvalidStableScaleDownPolicyRequiresTrafficRouting))
+		}
 	} else {
 		if canary.ScaleDownDelaySeconds != nil && canary.DynamicStableScale {
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("dynamicStableScale"), canary.DynamicStableScale, InvalidCanaryDynamicStableScaleWithScaleDownDelay))
+		}
+		if canary.StableScaleDownPolicy != nil {
+			if !canary.DynamicStableScale {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("stableScaleDownPolicy"), canary.StableScaleDownPolicy, InvalidStableScaleDownPolicyRequiresDynamicStableScale))
+			}
+			if canary.StableScaleDownPolicy.DelaySeconds != nil && *canary.StableScaleDownPolicy.DelaySeconds < 0 {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("stableScaleDownPolicy").Child("delaySeconds"), *canary.StableScaleDownPolicy.DelaySeconds, InvalidStableScaleDownPolicyDelaySeconds))
+			}
 		}
 		// only the nginx and plugin have this support for now
 		if canary.TrafficRouting.MaxTrafficWeight != nil {
